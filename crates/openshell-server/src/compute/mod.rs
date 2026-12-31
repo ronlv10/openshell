@@ -2462,9 +2462,14 @@ impl ComputeRuntime {
         };
         let authentication = serde_json::from_slice(launch_authentication)
             .map_err(|_| Status::internal("invalid sandbox launch authentication"))?;
-        Box::pin(supervision.prepare(sandbox, driver_sandbox, authentication))
-            .await
-            .map(Some)
+        Box::pin(supervision.prepare(
+            sandbox,
+            driver_sandbox,
+            authentication,
+            self.isolation_backend.as_ref(),
+        ))
+        .await
+        .map(Some)
     }
 
     /// Reserve shared supervision for a `StartSandbox` call and attach it to

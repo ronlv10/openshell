@@ -109,16 +109,31 @@ impl RegistrationTraceContext {
     }
 }
 
+/// Launch data of an instance whose boundary an endpoint-registered isolation
+/// backend provides. The supervisor dials the backend; no runtime joins.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IsolationBackendLaunch {
+    /// Operator-selected backend name admitted for this sandbox.
+    pub name: String,
+    /// Opaque driver descriptor passed unchanged to the backend.
+    pub descriptor: Vec<u8>,
+}
+
 /// Trusted launch material for one sandbox instance on a shared supervisor.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxInstanceRegistration {
-    /// Route handle the runtime names; also the instance's key on the host.
+    /// The instance's key on the host; also the route handle a runtime names.
     pub route: String,
     pub sandbox_id: String,
     pub sandbox_name: String,
-    /// Supervisor-side launch descriptor using the routed transport.
+    /// Supervisor-side launch descriptor. Uses the routed transport, or the
+    /// backend's endpoint when `isolation_backend` is set.
     pub runtime_descriptor: SandboxRuntimeDescriptor,
+    /// Set when a registered isolation backend provides the boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_backend: Option<IsolationBackendLaunch>,
     /// Launch-pinned bootstrap served through this instance's routed listener.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap: Option<openshell_sandbox_backend::bootstrap::JoinServerConfig>,
@@ -247,11 +262,31 @@ impl SandboxInstanceRegistration {
         openshell_sandbox_backend::runtime_routed::validate_route_handle(&self.route)
             .map_err(|error| RegistrationError::new(error.to_string()))?;
         let descriptor = &self.runtime_descriptor;
-        match &descriptor.transport {
-            SandboxTransport::RuntimeInitiatedRouted { route, .. } if *route == self.route => {}
-            _ => {
+        match (&self.isolation_backend, &descriptor.transport) {
+            (None, SandboxTransport::RuntimeInitiatedRouted { route, .. })
+                if *route == self.route => {}
+            (None, _) => {
                 return Err(RegistrationError::new(
                     "shared supervisor sandbox instances require this route's routed transport",
+                ));
+            }
+            (
+                Some(backend),
+                SandboxTransport::Unix { .. }
+                | SandboxTransport::Tcp { .. }
+                | SandboxTransport::Vsock { .. },
+            ) => {
+                openshell_sandbox_backend::delegated::validate_backend_name(&backend.name)
+                    .map_err(|error| RegistrationError::new(error.to_string()))?;
+                if self.bootstrap.is_some() {
+                    return Err(RegistrationError::new(
+                        "an isolation backend instance has no Join bootstrap",
+                    ));
+                }
+            }
+            (Some(_), _) => {
+                return Err(RegistrationError::new(
+                    "an isolation backend instance requires the backend's endpoint transport",
                 ));
             }
         }
@@ -525,6 +560,7 @@ mod tests {
                 resource_claims: BTreeMap::new(),
                 provisioning_evidence: join_server.config.provisioning_evidence.clone(),
             },
+            isolation_backend: None,
             bootstrap: Some(join_server),
             auth,
             main_process_spec: serde_json::to_string(&main_process).unwrap(),

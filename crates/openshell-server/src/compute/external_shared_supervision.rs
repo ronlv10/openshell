@@ -16,6 +16,11 @@
 //!    reservation plus the facts the driver returns
 //!    (`SharedSupervisionRuntime`).
 //!
+//! When the operator selected an isolation backend, the supervisor dials that
+//! backend and no runtime joins: the reservation holds no Join material, and
+//! the published instance carries the backend's endpoint and the driver's
+//! descriptor.
+//!
 //! Withdrawal is one rule: an instance is withdrawn once the sandbox record no
 //! longer runs its generation ([`ExternalSharedSupervision::withdraw_ended`]).
 
@@ -27,13 +32,15 @@ use std::sync::{Arc, OnceLock};
 use crate::persistence::{ObjectId, ObjectName, PersistenceError, WriteCondition};
 use crate::supervisor_pool::SupervisorPool;
 use openshell_core::ObjectWorkspace as _;
+use openshell_core::isolation_registration::BackendRegistration;
 use openshell_core::jwt::{
     SandboxId, SandboxLaunchAuthentication, SandboxRuntimeIdentity, SessionRotation,
     SessionVerificationKey,
 };
 use openshell_core::proto::Sandbox;
 use openshell_core::proto::compute::v1::{
-    DriverSandbox, DriverSandboxSpec, SharedSupervisionLaunch, SharedSupervisionRuntime,
+    DriverSandbox, DriverSandboxSpec, IsolationBackendRegistration, SharedSupervisionLaunch,
+    SharedSupervisionRuntime,
 };
 use openshell_core::proto::datamodel::v1::CredentialHandle;
 use openshell_core::sandbox_env::MainProcessConfig;
@@ -46,7 +53,7 @@ use openshell_sandbox_backend::boundary_protocol::{
 };
 use openshell_sandbox_backend::runtime_routed::new_route_handle;
 use openshell_supervisor_control::{
-    LaunchError, PoolLimits, ProxyCaMaterial, RegistrationTraceContext,
+    IsolationBackendLaunch, LaunchError, PoolLimits, ProxyCaMaterial, RegistrationTraceContext,
     SandboxInstanceRegistration, SecretPem, SharedSupervision, SupervisorHostController,
 };
 use prost::Message as _;
@@ -93,8 +100,8 @@ struct ReservationRecord {
     session_id: String,
     auth_epoch: u64,
     route: String,
-    /// Unix seconds.
-    join_expires_at: i64,
+    /// Unix seconds. Absent when an isolation backend provides the boundary.
+    join_expires_at: Option<i64>,
     /// Encoded `CredentialHandle` of the sealed [`ReservationSecrets`].
     secrets_handle: Vec<u8>,
 }
@@ -102,6 +109,16 @@ struct ReservationRecord {
 /// Sealed part of a reservation.
 #[derive(Clone, Serialize, Deserialize)]
 struct ReservationSecrets {
+    /// Absent when an isolation backend provides the boundary.
+    join: Option<JoinSecrets>,
+    proxy_ca_certificate_pem: String,
+    proxy_ca_private_key_pem: String,
+}
+
+/// What a runtime needs to join the shared supervisor, and the supervisor to
+/// accept it.
+#[derive(Clone, Serialize, Deserialize)]
+struct JoinSecrets {
     supervisor_endpoints: Vec<String>,
     join_token: String,
     verification_key: SessionVerificationKey,
@@ -110,11 +127,9 @@ struct ReservationSecrets {
     certificate_pem: String,
     private_key_pem: String,
     client_tls: SandboxTlsClientConfig,
-    proxy_ca_certificate_pem: String,
-    proxy_ca_private_key_pem: String,
 }
 
-impl ReservationSecrets {
+impl JoinSecrets {
     fn pending_join_server(&self) -> PendingJoinServer {
         PendingJoinServer {
             verification_key: self.verification_key.clone(),
@@ -137,14 +152,18 @@ pub struct PreparedSharedLaunch {
     child_env: HashMap<String, String>,
     authentication: SandboxLaunchAuthentication,
     secrets: ReservationSecrets,
+    isolation_backend: Option<BackendRegistration>,
 }
 
 impl PreparedSharedLaunch {
     /// The workload-facing part sent to the driver.
     pub(crate) fn launch(&self) -> SharedSupervisionLaunch {
+        let join = self.secrets.join.as_ref();
         SharedSupervisionLaunch {
-            supervisor_endpoints: self.secrets.supervisor_endpoints.clone(),
-            join_token: self.secrets.join_token.clone(),
+            supervisor_endpoints: join
+                .map(|join| join.supervisor_endpoints.clone())
+                .unwrap_or_default(),
+            join_token: join.map(|join| join.join_token.clone()).unwrap_or_default(),
             proxy_ca_certificate_pem: self.secrets.proxy_ca_certificate_pem.clone(),
         }
     }
@@ -179,17 +198,27 @@ impl ExternalSharedSupervision {
     }
 
     /// Reserve `authentication`'s generation of `sandbox` and return what the
-    /// driver needs to launch it.
+    /// driver needs to launch it. `isolation_backend` is the operator's
+    /// selection, if any.
     pub(crate) async fn prepare(
         &self,
         sandbox: &Sandbox,
         driver_sandbox: &DriverSandbox,
         authentication: SandboxLaunchAuthentication,
+        isolation_backend: Option<&IsolationBackendRegistration>,
     ) -> Result<PreparedSharedLaunch, Status> {
         authentication
             .validate()
             .map_err(|error| Status::internal(format!("invalid launch authentication: {error}")))?;
-        let (route, secrets) = self.reserve(sandbox, &authentication).await?;
+        let isolation_backend = isolation_backend
+            .map(BackendRegistration::try_from)
+            .transpose()
+            .map_err(|error| {
+                Status::internal(format!("invalid isolation backend registration: {error}"))
+            })?;
+        let (route, secrets) = self
+            .reserve(sandbox, &authentication, isolation_backend.is_some())
+            .await?;
         let spec = driver_sandbox.spec.as_ref();
         Ok(PreparedSharedLaunch {
             route,
@@ -205,6 +234,7 @@ impl ExternalSharedSupervision {
             child_env: build_child_env(spec),
             authentication,
             secrets,
+            isolation_backend,
         })
     }
 
@@ -274,6 +304,7 @@ impl ExternalSharedSupervision {
         &self,
         sandbox: &Sandbox,
         authentication: &SandboxLaunchAuthentication,
+        backend_bound: bool,
     ) -> Result<(String, ReservationSecrets), Status> {
         let pool = self.pool()?;
         let sandbox_id = sandbox.object_id();
@@ -295,21 +326,32 @@ impl ExternalSharedSupervision {
                 && record.generation == generation
                 && record.session_id == authentication.supervisor.session_id.to_string()
                 && record.auth_epoch == authentication.supervisor.auth_epoch.get()
-                && record.join_expires_at > now_secs() + JOIN_REUSE_MARGIN_SECS
-                && !redeemed
+                && match record.join_expires_at {
+                    Some(expires_at) => {
+                        !backend_bound
+                            && expires_at > now_secs() + JOIN_REUSE_MARGIN_SECS
+                            && !redeemed
+                    }
+                    None => backend_bound,
+                }
             {
                 let secrets = unseal(pool, owner, &record.secrets_handle).await?;
                 return Ok((record.route.clone(), secrets));
             }
-            let supervisor_endpoints = pool
-                .live_runtime_addresses()
-                .await
-                .map_err(Status::unavailable)?;
-            if supervisor_endpoints.is_empty() {
-                return Err(Status::unavailable(
-                    "no shared supervisor is connected to the gateway",
-                ));
-            }
+            let supervisor_endpoints = if backend_bound {
+                None
+            } else {
+                let endpoints = pool
+                    .live_runtime_addresses()
+                    .await
+                    .map_err(Status::unavailable)?;
+                if endpoints.is_empty() {
+                    return Err(Status::unavailable(
+                        "no shared supervisor is connected to the gateway",
+                    ));
+                }
+                Some(endpoints)
+            };
             let (record, secrets) = mint(sandbox_id, authentication, supervisor_endpoints)?;
             let handle = seal(pool, owner, &secrets).await?;
             let record = ReservationRecord {
@@ -394,30 +436,48 @@ async fn load_reservation(
     Ok(Some((record, object.resource_version, object.workspace)))
 }
 
+/// Mint a reservation. `supervisor_endpoints` are the addresses a runtime may
+/// join; `None` mints no Join material.
 fn mint(
     sandbox_id: &str,
     authentication: &SandboxLaunchAuthentication,
-    supervisor_endpoints: Vec<String>,
+    supervisor_endpoints: Option<Vec<String>>,
 ) -> Result<(ReservationRecord, ReservationSecrets), Status> {
     let route = new_route_handle();
     let supervisor = &authentication.supervisor;
-    let identity = SandboxRuntimeIdentity {
-        sandbox_id: SandboxId::parse(sandbox_id.to_string())
-            .map_err(|error| Status::internal(format!("invalid sandbox ID: {error}")))?,
-        runtime_generation: supervisor.runtime_generation.clone(),
-        auth_epoch: supervisor.auth_epoch,
+    let (join, join_expires_at) = match supervisor_endpoints {
+        Some(supervisor_endpoints) => {
+            let identity = SandboxRuntimeIdentity {
+                sandbox_id: SandboxId::parse(sandbox_id.to_string())
+                    .map_err(|error| Status::internal(format!("invalid sandbox ID: {error}")))?,
+                runtime_generation: supervisor.runtime_generation.clone(),
+                auth_epoch: supervisor.auth_epoch,
+            };
+            let expires_at = now_secs()
+                + i64::try_from(openshell_core::jwt::JOIN_TOKEN_TTL.as_secs()).unwrap_or(i64::MAX);
+            let (credentials, pending) = provision_pending(
+                &identity,
+                supervisor.session_id,
+                &authentication.gateway_id,
+                supervisor_endpoints.join(","),
+                route.clone(),
+                openshell_core::jwt::JOIN_TOKEN_TTL,
+            )
+            .map_err(|error| Status::internal(format!("provision join token: {error}")))?;
+            let join = JoinSecrets {
+                supervisor_endpoints,
+                join_token: credentials.join_token,
+                verification_key: pending.verification_key,
+                signing_key_pem: pending.signing_key_pem,
+                token_id: pending.token_id,
+                certificate_pem: pending.certificate_pem,
+                private_key_pem: pending.private_key_pem,
+                client_tls: pending.client_tls,
+            };
+            (Some(join), Some(expires_at))
+        }
+        None => (None, None),
     };
-    let join_expires_at = now_secs()
-        + i64::try_from(openshell_core::jwt::JOIN_TOKEN_TTL.as_secs()).unwrap_or(i64::MAX);
-    let (credentials, pending) = provision_pending(
-        &identity,
-        supervisor.session_id,
-        &authentication.gateway_id,
-        supervisor_endpoints.join(","),
-        route.clone(),
-        openshell_core::jwt::JOIN_TOKEN_TTL,
-    )
-    .map_err(|error| Status::internal(format!("provision join token: {error}")))?;
     let proxy_ca = generate_proxy_ca_material()
         .map_err(|error| Status::internal(format!("generate proxy CA material: {error}")))?;
     Ok((
@@ -430,14 +490,7 @@ fn mint(
             secrets_handle: Vec::new(),
         },
         ReservationSecrets {
-            supervisor_endpoints,
-            join_token: credentials.join_token,
-            verification_key: pending.verification_key,
-            signing_key_pem: pending.signing_key_pem,
-            token_id: pending.token_id,
-            certificate_pem: pending.certificate_pem,
-            private_key_pem: pending.private_key_pem,
-            client_tls: pending.client_tls,
+            join,
             proxy_ca_certificate_pem: proxy_ca.certificate_pem,
             proxy_ca_private_key_pem: proxy_ca.private_key_pem.expose_secret().to_string(),
         },
@@ -545,63 +598,109 @@ fn registration(
             ))
         })?;
     let resource_claims: BTreeMap<String, String> = runtime.resource_claims.into_iter().collect();
-    let supervisor_addrs = prepared
-        .secrets
-        .supervisor_endpoints
-        .iter()
-        .map(|endpoint| {
-            endpoint.parse::<SocketAddr>().map_err(|error| {
-                Status::internal(format!(
-                    "invalid shared supervisor endpoint {endpoint:?}: {error}"
-                ))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     let SandboxLaunchAuthentication {
         supervisor: auth,
         gateway_id,
         verification_keys,
     } = prepared.authentication;
-    let verification_keys = verification_keys
-        .into_iter()
-        .map(|key| {
-            let public_key_pem = String::from_utf8(key.public_key_pem).map_err(|error| {
-                Status::internal(format!("invalid gateway verification key PEM: {error}"))
-            })?;
-            Ok(GatewayVerificationKey {
-                key_id: key.key_id,
-                public_key_pem,
-            })
-        })
-        .collect::<Result<Vec<_>, Status>>()?;
-    let session_rotation = SessionRotation::new(1)
-        .map_err(|error| Status::internal(format!("invalid session rotation: {error}")))?;
     let generation = auth.runtime_generation.to_string();
-    let pending = prepared.secrets.pending_join_server();
-    let tls = pending.client_tls.clone();
-    let bootstrap = pending.finish(BoundaryConfig {
-        boundary_id: prepared.sandbox_id.clone(),
-        generation: generation.clone(),
-        session_id: auth.session_id,
-        session_rotation,
-        auth_epoch: auth.auth_epoch,
-        gateway_id,
-        verification_keys,
-        listener: BoundaryListener::RuntimeInitiatedTlsTcp {
-            authority: SUPERVISOR_AUTHORITY.to_string(),
-            addresses: supervisor_addrs,
-            tls: SandboxTlsServerConfig {
-                certificate_chain_path: PathBuf::from(PLACEHOLDER_TLS_CERT_PATH),
-                private_key_path: PathBuf::from(PLACEHOLDER_TLS_KEY_PATH),
+    let (transport, tls, bootstrap, isolation_backend) = match (
+        prepared.isolation_backend,
+        prepared.secrets.join,
+        runtime.isolation_backend,
+    ) {
+        (Some(registration), None, Some(backend)) => (
+            registration.endpoint.into(),
+            SandboxTlsClientConfig {
+                server_name: backend.tls_server_name,
+                trust_anchor_pem: backend.tls_trust_anchor_pem,
             },
-            route: Some(prepared.route.clone()),
-        },
-        resource_claims: resource_claims.clone(),
-        resource_claim_files: BTreeMap::new(),
-        workload_identity: workload_identity.clone(),
-        provisioning_evidence: provisioning_evidence.clone(),
-        child_env: prepared.child_env,
-    });
+            None,
+            Some(IsolationBackendLaunch {
+                name: registration.name,
+                descriptor: backend.descriptor,
+            }),
+        ),
+        (None, Some(join), None) => {
+            let supervisor_addrs = join
+                .supervisor_endpoints
+                .iter()
+                .map(|endpoint| {
+                    endpoint.parse::<SocketAddr>().map_err(|error| {
+                        Status::internal(format!(
+                            "invalid shared supervisor endpoint {endpoint:?}: {error}"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let verification_keys = verification_keys
+                .into_iter()
+                .map(|key| {
+                    let public_key_pem =
+                        String::from_utf8(key.public_key_pem).map_err(|error| {
+                            Status::internal(format!(
+                                "invalid gateway verification key PEM: {error}"
+                            ))
+                        })?;
+                    Ok(GatewayVerificationKey {
+                        key_id: key.key_id,
+                        public_key_pem,
+                    })
+                })
+                .collect::<Result<Vec<_>, Status>>()?;
+            let session_rotation = SessionRotation::new(1)
+                .map_err(|error| Status::internal(format!("invalid session rotation: {error}")))?;
+            let pending = join.pending_join_server();
+            let tls = pending.client_tls.clone();
+            let bootstrap = pending.finish(BoundaryConfig {
+                boundary_id: prepared.sandbox_id.clone(),
+                generation: generation.clone(),
+                session_id: auth.session_id,
+                session_rotation,
+                auth_epoch: auth.auth_epoch,
+                gateway_id,
+                verification_keys,
+                listener: BoundaryListener::RuntimeInitiatedTlsTcp {
+                    authority: SUPERVISOR_AUTHORITY.to_string(),
+                    addresses: supervisor_addrs,
+                    tls: SandboxTlsServerConfig {
+                        certificate_chain_path: PathBuf::from(PLACEHOLDER_TLS_CERT_PATH),
+                        private_key_path: PathBuf::from(PLACEHOLDER_TLS_KEY_PATH),
+                    },
+                    route: Some(prepared.route.clone()),
+                },
+                resource_claims: resource_claims.clone(),
+                resource_claim_files: BTreeMap::new(),
+                workload_identity: workload_identity.clone(),
+                provisioning_evidence: provisioning_evidence.clone(),
+                child_env: prepared.child_env,
+            });
+            (
+                SandboxTransport::RuntimeInitiatedRouted {
+                    authority: SUPERVISOR_AUTHORITY.to_string(),
+                    route: prepared.route.clone(),
+                },
+                tls,
+                Some(bootstrap),
+                None,
+            )
+        }
+        (Some(_), _, None) => {
+            return Err(Status::internal(
+                "compute driver omitted isolation_backend for an isolation backend launch",
+            ));
+        }
+        (None, _, Some(_)) => {
+            return Err(Status::internal(
+                "compute driver returned isolation_backend without an isolation backend launch",
+            ));
+        }
+        (Some(_), Some(_), Some(_)) | (None, None, None) => {
+            return Err(Status::internal(
+                "shared supervision reservation does not match the isolation backend selection",
+            ));
+        }
+    };
     Ok(SandboxInstanceRegistration {
         sandbox_id: prepared.sandbox_id.clone(),
         sandbox_name: prepared.sandbox_name,
@@ -610,16 +709,14 @@ fn registration(
             generation,
             session_id: auth.session_id,
             workload_identity,
-            transport: SandboxTransport::RuntimeInitiatedRouted {
-                authority: SUPERVISOR_AUTHORITY.to_string(),
-                route: prepared.route.clone(),
-            },
+            transport,
             tls,
             host_gateway_ip: None,
             resource_claims,
             provisioning_evidence,
         },
-        bootstrap: Some(bootstrap),
+        isolation_backend,
+        bootstrap,
         auth,
         main_process_spec: prepared.main_process_spec,
         workdir: None,

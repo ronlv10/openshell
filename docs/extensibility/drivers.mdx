@@ -107,6 +107,14 @@ A retry of the same generation receives the same Join token while it is
 unused, so a workload your driver already started can still join. Pool limits
 come from `[openshell.gateway.supervisor_pool]`.
 
+When the operator also selects an isolation backend, the shared supervisor
+dials that backend and no runtime joins. The launch carries only the public
+proxy CA, with no supervisor endpoints or Join token. Return
+`SharedSupervisionRuntime.isolation_backend` with your opaque descriptor and
+the server name and trust anchor of the backend's certificate. The backend's
+endpoint comes from the operator's registration. Another pool member cannot
+take over a running sandbox that uses an isolation backend.
+
 ## Credential Drivers
 
 Credential drivers store provider credentials behind opaque handles. The

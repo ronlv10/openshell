@@ -62,6 +62,14 @@ pub struct RegisteredBackendSetup {
     descriptor: SandboxRuntimeDescriptor,
 }
 
+impl RegisteredBackendSetup {
+    /// Setup for a descriptor whose endpoint trusted composition already chose.
+    #[must_use]
+    pub fn new(name: String, descriptor: SandboxRuntimeDescriptor) -> Self {
+        Self { name, descriptor }
+    }
+}
+
 impl BackendSetup for RegisteredBackendSetup {
     fn backend_name(&self) -> &str {
         &self.name

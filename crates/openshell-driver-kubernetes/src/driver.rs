@@ -6564,6 +6564,7 @@ fn shared_instance_registration(
     proxy_ca: crate::sandbox_runtime::ProxyCaMaterial,
 ) -> Result<SandboxInstanceRegistration, KubernetesDriverError> {
     Ok(SandboxInstanceRegistration {
+        isolation_backend: None,
         route: route.to_string(),
         sandbox_id: sandbox_id.to_string(),
         sandbox_name: annotation_or_label(object, LABEL_SANDBOX_NAME).ok_or_else(|| {
