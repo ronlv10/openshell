@@ -1085,27 +1085,26 @@ impl SharedHost {
             otlp_agent_protocol: openshell_core::sandbox_env::OtlpProtocol::Grpc,
         };
         let setup: Box<dyn crate::backend_setup::BackendSetup + Send> =
-            match registration.isolation_backend {
-                Some(backend) => Box::new(crate::backend_setup::RegisteredBackendSetup::new(
+            if let Some(backend) = registration.isolation_backend {
+                Box::new(crate::backend_setup::RegisteredBackendSetup::new(
                     backend.name,
                     registration.runtime_descriptor,
-                )),
-                None => {
-                    let mut setup = crate::backend_setup::RoutedBackendSetup::new(
-                        self.router.clone(),
-                        registration.route.clone(),
-                    )
-                    .with_bootstrap(bootstrap);
-                    if let Some(prepared) = self
-                        .prepared
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .get(&registration.route)
-                    {
-                        setup = setup.with_prepared_route(prepared.route.clone());
-                    }
-                    Box::new(setup)
+                ))
+            } else {
+                let mut setup = crate::backend_setup::RoutedBackendSetup::new(
+                    self.router.clone(),
+                    registration.route.clone(),
+                )
+                .with_bootstrap(bootstrap);
+                if let Some(prepared) = self
+                    .prepared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&registration.route)
+                {
+                    setup = setup.with_prepared_route(prepared.route.clone());
                 }
+                Box::new(setup)
             };
         crate::sandbox_instance_host::sandbox_instance_launch(
             setup,

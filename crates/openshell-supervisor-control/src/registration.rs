@@ -133,7 +133,7 @@ pub struct SandboxInstanceRegistration {
     pub runtime_descriptor: SandboxRuntimeDescriptor,
     /// Set when a registered isolation backend provides the boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub isolation_backend: Option<IsolationBackendLaunch>,
+    pub isolation_backend: Option<Box<IsolationBackendLaunch>>,
     /// Launch-pinned bootstrap served through this instance's routed listener.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap: Option<openshell_sandbox_backend::bootstrap::JoinServerConfig>,

@@ -344,14 +344,9 @@ impl ExternalSharedSupervision {
                 && record.generation == generation
                 && record.session_id == authentication.supervisor.session_id.to_string()
                 && record.auth_epoch == authentication.supervisor.auth_epoch.get()
-                && match record.join_expires_at {
-                    Some(expires_at) => {
-                        !backend_bound
-                            && expires_at > now_secs() + JOIN_REUSE_MARGIN_SECS
-                            && !redeemed
-                    }
-                    None => backend_bound,
-                }
+                && record.join_expires_at.map_or(backend_bound, |expires_at| {
+                    !backend_bound && expires_at > now_secs() + JOIN_REUSE_MARGIN_SECS && !redeemed
+                })
             {
                 let secrets = unseal(pool, owner, &record.secrets_handle).await?;
                 return Ok((record.route.clone(), secrets));
@@ -634,10 +629,10 @@ fn registration(
                 trust_anchor_pem: backend.tls_trust_anchor_pem,
             },
             None,
-            Some(IsolationBackendLaunch {
+            Some(Box::new(IsolationBackendLaunch {
                 name: registration.name,
                 descriptor: backend.descriptor,
-            }),
+            })),
         ),
         (None, Some(join), None) => {
             let supervisor_addrs = join

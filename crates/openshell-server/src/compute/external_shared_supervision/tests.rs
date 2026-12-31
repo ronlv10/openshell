@@ -352,10 +352,10 @@ async fn an_isolation_backend_launch_publishes_the_backend_endpoint_without_join
     assert!(registration.bootstrap.is_none());
     assert_eq!(
         registration.isolation_backend,
-        Some(IsolationBackendLaunch {
+        Some(Box::new(IsolationBackendLaunch {
             name: "external".into(),
             descriptor: b"driver-descriptor".to_vec(),
-        })
+        }))
     );
     assert_eq!(
         registration.runtime_descriptor.transport,

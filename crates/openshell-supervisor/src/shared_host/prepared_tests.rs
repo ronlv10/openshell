@@ -428,10 +428,12 @@ async fn isolation_backend_instances_dial_the_backend_endpoint() {
     let temp = tempfile::tempdir().unwrap();
     let host = host(temp.path());
     let mut registration = activation(&prepared("rt-backend-0123456789"));
-    registration.isolation_backend = Some(openshell_supervisor_control::IsolationBackendLaunch {
-        name: "external".into(),
-        descriptor: b"driver-descriptor".to_vec(),
-    });
+    registration.isolation_backend = Some(Box::new(
+        openshell_supervisor_control::IsolationBackendLaunch {
+            name: "external".into(),
+            descriptor: b"driver-descriptor".to_vec(),
+        },
+    ));
     assert!(
         registration
             .validate()
