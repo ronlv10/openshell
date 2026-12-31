@@ -681,10 +681,10 @@ impl SupervisorHostController {
     /// Returns whether the route is assigned here.
     pub fn request_suspend(&self, route: &str) -> bool {
         let mut desired = lock(&self.inner.desired);
-        if !desired
+        if desired
             .assignments
             .get(route)
-            .is_some_and(|assigned| !assigned.assignment.prepared)
+            .is_none_or(|assigned| assigned.assignment.prepared)
         {
             return false;
         }
