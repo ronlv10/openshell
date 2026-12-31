@@ -2462,9 +2462,14 @@ impl ComputeRuntime {
         };
         let authentication = serde_json::from_slice(launch_authentication)
             .map_err(|_| Status::internal("invalid sandbox launch authentication"))?;
-        Box::pin(supervision.prepare(sandbox, driver_sandbox, authentication))
-            .await
-            .map(Some)
+        Box::pin(supervision.prepare(
+            sandbox,
+            driver_sandbox,
+            authentication,
+            self.isolation_backend.as_ref(),
+        ))
+        .await
+        .map(Some)
     }
 
     /// Reserve shared supervision for a `StartSandbox` call and attach it to
@@ -5827,7 +5832,7 @@ impl ComputeRuntime {
         use openshell_core::proto::compute::v1::StartSandboxResponse;
 
         enum RestartOutcome {
-            Started(StartSandboxResponse),
+            Started(Box<StartSandboxResponse>),
             Superseded,
             DriverError(&'static str, Status),
         }
@@ -5988,7 +5993,7 @@ impl ComputeRuntime {
                         .publish_shared_launch(shared_launch, shared_runtime)
                         .await
                     {
-                        Ok(()) => RestartOutcome::Started(response),
+                        Ok(()) => RestartOutcome::Started(Box::new(response)),
                         Err(status) => RestartOutcome::DriverError("start", status),
                     },
                 )
@@ -5999,7 +6004,7 @@ impl ComputeRuntime {
 
         let (outcome, settled) = result;
         let response = match outcome {
-            RestartOutcome::Started(response) => response,
+            RestartOutcome::Started(response) => *response,
             RestartOutcome::Superseded => return Ok(()),
             RestartOutcome::DriverError(stage, status) => {
                 return self

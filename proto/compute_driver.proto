@@ -285,10 +285,12 @@ message DriverSandboxSpec {
 // driver. Workload configuration and TLS private keys stay with the supervisor;
 // the driver passes only these workload-facing values to the runtime.
 message SharedSupervisionLaunch {
-  // Shared supervisor addresses the workload may dial (host:port).
+  // Shared supervisor addresses the workload may dial (host:port). Empty when
+  // an isolation backend is selected: the supervisor dials the backend.
   repeated string supervisor_endpoints = 1;
   // Single-use versioned Join token (OSJOIN1.<payload>) carrying the supervisor
   // CA digest, shared-supervisor route, and generation-scoped bearer JWT.
+  // Empty when an isolation backend is selected.
   string join_token = 2 [(openshell.options.v1.secret) = true];
   // Public proxy CA certificate PEM trusted inside the workload.
   string proxy_ca_certificate_pem = 3;
@@ -303,6 +305,20 @@ message SharedSupervisionRuntime {
   bytes provisioning_evidence = 2;
   // Driver-specific immutable resource coordinates bound at attach.
   map<string, string> resource_claims = 3;
+  // Required when the launch selected an isolation backend, absent otherwise.
+  SharedSupervisionBackend isolation_backend = 4;
+}
+
+// What a shared supervisor needs to open a sandbox's boundary on the
+// operator-registered isolation backend. The endpoint comes from the
+// registration, never from the driver.
+message SharedSupervisionBackend {
+  // Opaque driver descriptor passed unchanged to the backend.
+  bytes descriptor = 1;
+  // Server name the backend's certificate must carry.
+  string tls_server_name = 2;
+  // PEM trust anchor for the backend's certificate.
+  string tls_trust_anchor_pem = 3;
 }
 
 // Trusted operator registration delivered to the compute driver on every

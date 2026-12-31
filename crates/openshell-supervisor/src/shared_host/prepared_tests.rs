@@ -83,6 +83,7 @@ fn activation(prepared: &PreparedRuntimeRegistration) -> SandboxInstanceRegistra
         route: prepared.route.clone(),
         sandbox_id: descriptor.boundary_id.clone(),
         sandbox_name: "claimed".into(),
+        isolation_backend: None,
         auth: serde_json::from_value(serde_json::json!({
             "session_id": descriptor.session_id,
             "runtime_generation": descriptor.generation,
@@ -417,4 +418,48 @@ async fn prepared_routes_share_capacity_with_active_instances_and_activation_use
     );
     assert_eq!(unstarted, vec![overflow.route.as_str()]);
     host.shut_down().await;
+}
+
+/// An instance bound to a registered isolation backend carries the backend's
+/// endpoint in place of the routed transport, and launches without a route on
+/// the shared listener.
+#[tokio::test]
+async fn isolation_backend_instances_dial_the_backend_endpoint() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = host(temp.path());
+    let mut registration = activation(&prepared("rt-backend-0123456789"));
+    registration.isolation_backend = Some(Box::new(
+        openshell_supervisor_control::IsolationBackendLaunch {
+            name: "external".into(),
+            descriptor: b"driver-descriptor".to_vec(),
+        },
+    ));
+    assert!(
+        registration
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("backend's endpoint transport")
+    );
+
+    registration.runtime_descriptor.transport = SandboxTransport::Tcp {
+        authority: "backend.internal".into(),
+        addresses: vec!["127.0.0.1:7443".parse().unwrap()],
+    };
+    registration.validate().unwrap();
+    let dir = temp.path().join("instance");
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(
+        host.instance_launch(registration.clone(), None, &dir)
+            .is_ok()
+    );
+
+    registration.isolation_backend = None;
+    assert!(
+        registration
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("routed transport")
+    );
 }

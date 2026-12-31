@@ -82,6 +82,36 @@ fn runtime_facts() -> SharedSupervisionRuntime {
         }),
         provisioning_evidence: serde_json::to_vec(&evidence).unwrap(),
         resource_claims: HashMap::from([("vm_id".into(), "vm-42".into())]),
+        isolation_backend: None,
+    }
+}
+
+fn backend_registration() -> IsolationBackendRegistration {
+    (&BackendRegistration {
+        name: "external".into(),
+        endpoint: openshell_core::isolation_registration::SandboxTransport::Tcp {
+            authority: "backend.internal".into(),
+            addresses: vec!["10.0.0.9:7443".parse().unwrap()],
+        },
+    })
+        .try_into()
+        .unwrap()
+}
+
+fn backend_facts() -> SharedSupervisionRuntime {
+    let tls = openshell_sandbox_backend::boundary_protocol::generate_sandbox_tls_material(
+        openshell_core::SandboxSessionId::new(),
+    )
+    .unwrap();
+    SharedSupervisionRuntime {
+        isolation_backend: Some(
+            openshell_core::proto::compute::v1::SharedSupervisionBackend {
+                descriptor: b"driver-descriptor".to_vec(),
+                tls_server_name: tls.server_name,
+                tls_trust_anchor_pem: tls.trust_anchor_pem,
+            },
+        ),
+        ..runtime_facts()
     }
 }
 
@@ -134,6 +164,7 @@ async fn reserves_before_the_driver_publishes_reuses_and_withdraws() {
             &sandbox,
             &driver_sandbox(),
             launch_authentication(&authority, session),
+            None,
         )
         .await
         .unwrap();
@@ -154,6 +185,7 @@ async fn reserves_before_the_driver_publishes_reuses_and_withdraws() {
             &sandbox,
             &driver_sandbox(),
             launch_authentication(&authority, session),
+            None,
         )
         .await
         .unwrap();
@@ -208,6 +240,7 @@ async fn reserves_before_the_driver_publishes_reuses_and_withdraws() {
             &stored_sandbox(&pool).await,
             &driver_sandbox(),
             launch_authentication(&authority, session),
+            None,
         )
         .await
         .unwrap();
@@ -247,9 +280,117 @@ async fn a_launch_without_a_connected_supervisor_is_unavailable() {
             &stored_sandbox(&pool).await,
             &driver_sandbox(),
             launch_authentication(&authority(), uuid::Uuid::new_v4()),
+            None,
         )
         .await
         .err()
         .expect("no supervisor");
     assert_eq!(error.code(), tonic::Code::Unavailable);
+}
+
+#[tokio::test]
+async fn an_isolation_backend_launch_publishes_the_backend_endpoint_without_join() {
+    let fixture = Fixture::new().await;
+    fixture.member("m1", "p1", false).await;
+    fixture
+        .sandbox(SANDBOX, &generation(), SandboxPhase::Provisioning)
+        .await;
+    let (supervision, pool) = supervision(&fixture);
+    let authority = authority();
+    let session = uuid::Uuid::new_v4();
+    let sandbox = stored_sandbox(&pool).await;
+    let backend = backend_registration();
+
+    let prepared = supervision
+        .prepare(
+            &sandbox,
+            &driver_sandbox(),
+            launch_authentication(&authority, session),
+            Some(&backend),
+        )
+        .await
+        .unwrap();
+    let launch = prepared.launch();
+    assert!(launch.supervisor_endpoints.is_empty());
+    assert!(launch.join_token.is_empty());
+    assert!(
+        launch
+            .proxy_ca_certificate_pem
+            .contains("BEGIN CERTIFICATE")
+    );
+
+    // A retry keeps the reservation, so the workload's proxy CA stays valid.
+    let retried = supervision
+        .prepare(
+            &sandbox,
+            &driver_sandbox(),
+            launch_authentication(&authority, session),
+            Some(&backend),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retried.route, prepared.route);
+    assert_eq!(
+        retried.launch().proxy_ca_certificate_pem,
+        launch.proxy_ca_certificate_pem
+    );
+
+    // The driver must say how to reach and trust the backend.
+    let error = supervision
+        .publish(retried, runtime_facts())
+        .await
+        .unwrap_err();
+    assert!(error.message().contains("omitted isolation_backend"));
+
+    supervision
+        .publish(prepared, backend_facts())
+        .await
+        .unwrap();
+    let assignments = supervision.controller().assignments();
+    assert_eq!(assignments.len(), 1);
+    let registration = SandboxInstanceRegistration::from_assignment(&assignments[0]).unwrap();
+    assert!(registration.bootstrap.is_none());
+    assert_eq!(
+        registration.isolation_backend,
+        Some(Box::new(IsolationBackendLaunch {
+            name: "external".into(),
+            descriptor: b"driver-descriptor".to_vec(),
+        }))
+    );
+    assert_eq!(
+        registration.runtime_descriptor.transport,
+        SandboxTransport::Tcp {
+            authority: "backend.internal".into(),
+            addresses: vec!["10.0.0.9:7443".parse().unwrap()],
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_backend_descriptor_without_a_selected_backend_is_refused() {
+    let fixture = Fixture::new().await;
+    fixture.member("m1", "p1", false).await;
+    fixture
+        .sandbox(SANDBOX, &generation(), SandboxPhase::Provisioning)
+        .await;
+    let (supervision, pool) = supervision(&fixture);
+    let prepared = supervision
+        .prepare(
+            &stored_sandbox(&pool).await,
+            &driver_sandbox(),
+            launch_authentication(&authority(), uuid::Uuid::new_v4()),
+            None,
+        )
+        .await
+        .unwrap();
+    let error = supervision
+        .publish(prepared, backend_facts())
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .message()
+            .contains("without an isolation backend launch")
+    );
+    assert!(supervision.controller().assignments().is_empty());
 }

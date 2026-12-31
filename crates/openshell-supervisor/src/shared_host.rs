@@ -997,10 +997,17 @@ impl SharedHost {
         let main_process =
             openshell_core::sandbox_env::MainProcessConfig::decode(&registration.main_process_spec)
                 .map_err(ControlError::Invalid)?;
-        let descriptor = registration
-            .runtime_descriptor
-            .backend_descriptor()
-            .map_err(|error| ControlError::Invalid(error.to_string()))?;
+        let descriptor = match &registration.isolation_backend {
+            Some(backend) => openshell_isolation_interface::contract::BackendDescriptor {
+                backend_name: backend.name.clone(),
+                payload: backend.descriptor.clone(),
+            },
+            None => registration
+                .runtime_descriptor
+                .backend_descriptor()
+                .map_err(|error| ControlError::Invalid(error.to_string()))?,
+        };
+        let admitted_isolation_backend = descriptor.backend_name.clone();
         let ca_certificate = dir.join("proxy-ca.crt");
         let ca_private_key = dir.join("proxy-ca.key");
         write_private_file(
@@ -1050,7 +1057,7 @@ impl SharedHost {
             nat64_prefixes: self.nat64_prefixes.clone(),
             backend_descriptor: descriptor,
             auth_bundle: registration.auth,
-            admitted_isolation_backend: Some(openshell_sandbox_backend::BACKEND_NAME.to_string()),
+            admitted_isolation_backend: Some(admitted_isolation_backend),
             main_exit_marker: None,
             attach_request_timeout: self.attach_request_timeout,
             trace_context: registration.trace_context,
@@ -1072,21 +1079,30 @@ impl SharedHost {
             otlp_agent_endpoint: None,
             otlp_agent_protocol: openshell_core::sandbox_env::OtlpProtocol::Grpc,
         };
-        let mut setup = crate::backend_setup::RoutedBackendSetup::new(
-            self.router.clone(),
-            registration.route.clone(),
-        )
-        .with_bootstrap(bootstrap);
-        if let Some(prepared) = self
-            .prepared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&registration.route)
-        {
-            setup = setup.with_prepared_route(prepared.route.clone());
-        }
+        let setup: Box<dyn crate::backend_setup::BackendSetup + Send> =
+            if let Some(backend) = registration.isolation_backend {
+                Box::new(crate::backend_setup::RegisteredBackendSetup::new(
+                    backend.name,
+                    registration.runtime_descriptor,
+                ))
+            } else {
+                let mut setup = crate::backend_setup::RoutedBackendSetup::new(
+                    self.router.clone(),
+                    registration.route.clone(),
+                )
+                .with_bootstrap(bootstrap);
+                if let Some(prepared) = self
+                    .prepared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&registration.route)
+                {
+                    setup = setup.with_prepared_route(prepared.route.clone());
+                }
+                Box::new(setup)
+            };
         crate::sandbox_instance_host::sandbox_instance_launch(
-            Box::new(setup),
+            setup,
             config,
             gateway_credentials,
             dir,
