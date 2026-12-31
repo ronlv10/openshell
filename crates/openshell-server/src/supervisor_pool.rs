@@ -132,6 +132,8 @@ const LIST_LIMIT: u32 = 1024;
 /// look failed alone, so members cut off by a gateway restart reconnect and
 /// refresh their records before anything moves.
 const TAKEOVER_STARTUP_GRACE: Duration = Duration::from_secs(30);
+/// How long a shared supervisor has to suspend an instance's boundary.
+const INSTANCE_SUSPEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Most records of ended generations removed per pass.
 const CLEANUP_PER_PASS: usize = 64;
 /// Most launch materials one pass loads from the credential store.
@@ -2370,6 +2372,58 @@ impl SupervisorPool {
         for record in records {
             if !generation_runs(sandbox.as_ref(), &record.payload.generation) {
                 self.withdraw_record(&record).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ask the supervisor of each running instance of `sandbox_id` to suspend
+    /// its boundary, and wait until it reports the instance ended. An
+    /// instance no supervisor hosts has nothing to suspend.
+    pub(crate) async fn suspend_instances(&self, sandbox_id: &str) -> Result<(), String> {
+        let records: Vec<_> = self
+            .all_assignments()
+            .await
+            .map_err(|error| format!("list supervisor pool instances: {error}"))?
+            .into_values()
+            .filter(|record| !record.payload.prepared && record.payload.sandbox_id == sandbox_id)
+            .collect();
+        let mut reports = self.controller.report_changes();
+        let deadline = tokio::time::Instant::now() + INSTANCE_SUSPEND_TIMEOUT;
+        for record in records {
+            let route = &record.payload.route;
+            if !self.controller.request_suspend(route) {
+                continue;
+            }
+            loop {
+                reports.borrow_and_update();
+                match self.controller.observed(route) {
+                    openshell_supervisor_control::ObservedInstance::Absent => break,
+                    openshell_supervisor_control::ObservedInstance::Reported(status) => {
+                        match status.phase() {
+                            SandboxInstancePhase::Exited => break,
+                            SandboxInstancePhase::Failed => {
+                                return Err(format!(
+                                    "shared supervisor instance failed while suspending: {}",
+                                    status.error
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    openshell_supervisor_control::ObservedInstance::NoHost
+                    | openshell_supervisor_control::ObservedInstance::Pending => {}
+                }
+                match tokio::time::timeout_at(deadline, reports.changed()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) | Err(_) => {
+                        return Err(
+                            "the shared supervisor did not suspend the sandbox's isolation \
+                             boundary in time"
+                                .to_string(),
+                        );
+                    }
+                }
             }
         }
         Ok(())

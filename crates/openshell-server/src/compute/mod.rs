@@ -2944,6 +2944,11 @@ impl ComputeRuntime {
     ) -> Result<(), Status> {
         let request_id = sandbox_id.to_string();
         let name = sandbox_name.to_string();
+        if operation == QuiesceOperation::Suspend
+            && let Some(supervision) = &self.external_shared_supervision
+        {
+            Box::pin(supervision.suspend(sandbox_id)).await?;
+        }
         match operation {
             QuiesceOperation::Stop => self
                 .driver

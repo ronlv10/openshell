@@ -261,6 +261,24 @@ impl ExternalSharedSupervision {
             })
     }
 
+    /// Have the shared supervisor suspend the boundary of a sandbox an
+    /// isolation backend provides, before the driver suspends its compute. A
+    /// joined runtime is suspended by its driver alone.
+    pub(crate) async fn suspend(&self, sandbox_id: &str) -> Result<(), Status> {
+        let Some(pool) = self.pool.get() else {
+            return Ok(());
+        };
+        let backend_bound = load_reservation(pool, sandbox_id)
+            .await?
+            .is_some_and(|(record, _, _)| record.join_expires_at.is_none());
+        if !backend_bound {
+            return Ok(());
+        }
+        pool.suspend_instances(sandbox_id)
+            .await
+            .map_err(Status::unavailable)
+    }
+
     /// Withdraw the sandbox's instances and reservation whose generation the
     /// sandbox record no longer runs.
     pub(crate) async fn withdraw_ended(&self, sandbox_id: &str) -> Result<(), String> {

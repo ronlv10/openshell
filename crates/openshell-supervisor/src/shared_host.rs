@@ -731,6 +731,11 @@ impl SharedHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             snapshot.stop_routes.iter().cloned().collect();
+        for route in &snapshot.suspend_routes {
+            // False for an instance that already ended, which a repeated
+            // snapshot still lists.
+            let _ = self.host.request_suspend(route);
+        }
         // Owned instances the gateway could not describe yet are kept as they
         // are: neither started, released, nor stopped.
         routes.extend(snapshot.keep_routes.iter().cloned());

@@ -113,7 +113,9 @@ proxy CA, with no supervisor endpoints or Join token. Return
 `SharedSupervisionRuntime.isolation_backend` with your opaque descriptor and
 the server name and trust anchor of the backend's certificate. The backend's
 endpoint comes from the operator's registration. Another pool member cannot
-take over a running sandbox that uses an isolation backend.
+take over a running sandbox that uses an isolation backend. On `SuspendSandbox`, the
+gateway first has the shared supervisor suspend the sandbox's boundary on the
+backend, then calls the driver.
 
 ## Credential Drivers
 
