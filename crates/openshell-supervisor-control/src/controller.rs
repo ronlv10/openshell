@@ -270,6 +270,9 @@ struct Desired {
     /// Withdrawn instances to stop, with the owner and the time of
     /// withdrawal.
     stopping: BTreeMap<String, (InstanceOwner, tokio::time::Instant)>,
+    /// Assigned instances asked to suspend, until their route is assigned
+    /// other launch material or withdrawn.
+    suspending: BTreeSet<String>,
 }
 
 impl Desired {
@@ -381,6 +384,8 @@ struct Inner {
     /// Counts changes to the pool members this gateway serves: a member
     /// stream attached or ended, or a member announced leaving.
     membership: watch::Sender<u64>,
+    /// Counts the status reports hosts sent on streams this gateway serves.
+    reports: watch::Sender<u64>,
     observed: Mutex<Observed>,
     /// This replica's peer endpoint, sent in every `HostAccepted`.
     peer_endpoint: Mutex<String>,
@@ -451,6 +456,7 @@ impl SupervisorHostController {
                 credential: watch::Sender::new(None),
                 revision: watch::Sender::new(0),
                 membership: watch::Sender::new(0),
+                reports: watch::Sender::new(0),
                 observed: Mutex::new(Observed::default()),
                 peer_endpoint: Mutex::new(String::new()),
                 limits: Mutex::new(PoolLimits::default()),
@@ -620,7 +626,9 @@ impl SupervisorHostController {
         }
         let next = desired.revision + 1;
         desired.stopping.remove(&assignment.route);
+        let route = assignment.route.clone();
         if desired.put(assignment, next) {
+            desired.suspending.remove(&route);
             desired.revision = next;
             self.inner.revision.send_replace(next);
         }
@@ -654,6 +662,7 @@ impl SupervisorHostController {
             pool.view.owners.get(route).cloned()
         };
         desired.pending_activations.remove(route);
+        desired.suspending.remove(route);
         let removed = desired.assignments.remove(route).is_some();
         if let Some(owner) = &owner {
             desired.stopping.insert(
@@ -664,6 +673,32 @@ impl SupervisorHostController {
         if removed || owner.is_some() {
             self.bump(&mut desired);
         }
+    }
+
+    /// Ask the owner of the instance assigned on `route` to suspend its
+    /// boundary. Only a host streaming to this gateway replica is asked;
+    /// [`Self::observed`] reports the instance exited once it suspended.
+    /// Returns whether the route is assigned here.
+    pub fn request_suspend(&self, route: &str) -> bool {
+        let mut desired = lock(&self.inner.desired);
+        if !desired
+            .assignments
+            .get(route)
+            .is_some_and(|assigned| !assigned.assignment.prepared)
+        {
+            return false;
+        }
+        if desired.suspending.insert(route.to_string()) {
+            self.bump(&mut desired);
+        }
+        true
+    }
+
+    /// Changes whenever a host streaming to this gateway replica reports its
+    /// instances.
+    #[must_use]
+    pub fn report_changes(&self) -> watch::Receiver<u64> {
+        self.inner.reports.subscribe()
     }
 
     /// Replace the durable pool view, derived from records listed at
@@ -1315,6 +1350,9 @@ impl SupervisorHostController {
                 .is_some_and(|previous| previous.leaving);
         session.status = Some(status);
         drop(observed);
+        self.inner
+            .reports
+            .send_modify(|reports| *reports = reports.wrapping_add(1));
         if leaving {
             // Membership records follow the leaving flag at once.
             self.membership_changed();
@@ -1385,6 +1423,12 @@ impl SupervisorHostController {
                 })
             })
             .collect();
+        let suspend_routes = desired
+            .suspending
+            .iter()
+            .filter(|route| assigned_terms.contains_key(*route))
+            .cloned()
+            .collect();
         let now = tokio::time::Instant::now();
         desired
             .stopping
@@ -1435,6 +1479,7 @@ impl SupervisorHostController {
             pool: true,
             stop_routes,
             keep_routes,
+            suspend_routes,
             recovery_timeout: Some(prost_types::Duration {
                 seconds: i64::from(pool.recovery_timeout_secs),
                 nanos: 0,
@@ -1510,6 +1555,7 @@ impl SupervisorHostController {
                     previous.instances == snapshot.instances
                         && previous.stop_routes == snapshot.stop_routes
                         && previous.keep_routes == snapshot.keep_routes
+                        && previous.suspend_routes == snapshot.suspend_routes
                 });
                 let needs_ack = last_snapshot.as_ref().is_some_and(|previous| {
                     self.snapshot_requires_ack(&snapshot, previous.revision)
@@ -2421,9 +2467,17 @@ mod tests {
         );
         assert!(term.grant.is_empty() && term.gateway_token.is_empty());
 
+        // A suspend request is listed for the instance's owner alone, until
+        // the instance is withdrawn.
+        assert!(controller.request_suspend("rt-a"));
+        assert!(!controller.request_suspend("rt-unassigned"));
+        assert_eq!(controller.snapshot(one).unwrap().suspend_routes, ["rt-a"]);
+        assert!(controller.snapshot(two).unwrap().suspend_routes.is_empty());
+
         // Withdrawing an instance lists it for its owner, and only its owner,
         // to stop, and for the gateway to remove its durable record.
         controller.unassign("rt-a");
+        assert!(controller.snapshot(one).unwrap().suspend_routes.is_empty());
         assert_eq!(controller.snapshot(one).unwrap().stop_routes, ["rt-a"]);
         assert!(controller.snapshot(two).unwrap().stop_routes.is_empty());
         assert!(controller.stopping_routes().contains("rt-a"));

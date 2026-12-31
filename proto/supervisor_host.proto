@@ -154,6 +154,12 @@ message AssignmentSnapshot {
   // it. The host offers it to each instance's runtime when it attaches;
   // absent keeps the runtime default.
   google.protobuf.Duration recovery_timeout = 7;
+  // Pool hosts only: assigned routes whose sandbox is suspending. The host
+  // asks each one's isolation backend to suspend the boundary and retain its
+  // state, then reports the instance EXITED with exit code 0, as a dedicated
+  // supervisor exits after a suspend. An instance whose backend cannot
+  // suspend keeps running.
+  repeated string suspend_routes = 8;
 }
 
 // A pool host asks where a route it does not own is supervised, so a sandbox
